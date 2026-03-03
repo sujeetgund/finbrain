@@ -1,10 +1,20 @@
-from fastapi import FastAPI, File, HTTPException, UploadFile, status
+from datetime import datetime
+from decimal import Decimal
+from typing import Literal
+
+from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from extract_gpay import parse_transactions_from_file, verify
+from db.session import get_db
+from models.transaction import Transaction as TransactionEntity
 from schemas import (
     ErrorResponseModel,
     ExtractResponseModel,
     ExtractionPayloadModel,
+    StoredTransactionModel,
     TransactionModel,
     TransactionPeriodModel,
     VerificationModel,
@@ -18,6 +28,17 @@ app = FastAPI(
     description="Extract transaction data from Google Pay statement PDFs.",
     version="0.1.0",
 )
+
+
+def _parse_statement_datetime(value: str) -> datetime:
+    formats = ["%d %b, %Y %I:%M %p", "%d %b, %Y"]
+    for format_str in formats:
+        try:
+            return datetime.strptime(value, format_str)
+        except ValueError:
+            continue
+
+    raise ValueError(f"Unsupported transaction date format: {value}")
 
 
 def _get_upload_size(file_obj) -> int:
@@ -45,6 +66,7 @@ def health() -> dict:
 )
 def extract_gpay_statement(
     statement: UploadFile = File(..., description="Google Pay statement PDF file"),
+    db: Session = Depends(get_db),
 ) -> ExtractResponseModel:
     filename = statement.filename or ""
     if not filename.lower().endswith(".pdf"):
@@ -84,6 +106,36 @@ def extract_gpay_statement(
 
     verification_result = verify(transactions, period)
 
+    db_transactions: list[TransactionEntity] = []
+    for transaction in transactions:
+        try:
+            transaction_date = _parse_statement_datetime(transaction.date)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+
+        db_transactions.append(
+            TransactionEntity(
+                transaction_date=transaction_date,
+                payee=transaction.payee,
+                type=transaction.type,
+                amount=Decimal(str(transaction.amount)),
+                upi_id=transaction.upiTransactionId,
+            )
+        )
+
+    try:
+        db.add_all(db_transactions)
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to persist transactions: {exc}",
+        ) from exc
+
     payload = ExtractionPayloadModel(
         transactionPeriod=(
             TransactionPeriodModel(
@@ -100,6 +152,7 @@ def extract_gpay_statement(
             TransactionModel(
                 date=t.date,
                 payee=t.payee,
+                type=t.type,
                 amount=t.amount,
                 upiTransactionId=t.upiTransactionId,
             )
@@ -122,3 +175,54 @@ def extract_gpay_statement(
         data=payload,
         verification=verification,
     )
+
+
+@app.get(
+    "/transactions",
+    response_model=list[StoredTransactionModel],
+    responses={500: {"model": ErrorResponseModel}},
+)
+def get_transactions(
+    start_date: datetime | None = Query(default=None),
+    end_date: datetime | None = Query(default=None),
+    payees: list[str] | None = Query(default=None),
+    transaction_type: Literal["credit", "debit"] | None = Query(
+        default=None,
+        alias="type",
+    ),
+    db: Session = Depends(get_db),
+) -> list[StoredTransactionModel]:
+    query = select(TransactionEntity)
+
+    if start_date:
+        query = query.where(TransactionEntity.transaction_date >= start_date)
+    if end_date:
+        query = query.where(TransactionEntity.transaction_date <= end_date)
+    if payees:
+        query = query.where(TransactionEntity.payee.in_(payees))
+    if transaction_type:
+        query = query.where(TransactionEntity.type == transaction_type)
+
+    query = query.order_by(
+        TransactionEntity.transaction_date.desc(), TransactionEntity.id.desc()
+    )
+
+    try:
+        rows = db.execute(query).scalars().all()
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to read transactions: {exc}",
+        ) from exc
+
+    return [
+        StoredTransactionModel(
+            id=row.id,
+            transaction_date=row.transaction_date,
+            payee=row.payee,
+            type=row.type,
+            amount=row.amount,
+            upi_id=row.upi_id,
+        )
+        for row in rows
+    ]

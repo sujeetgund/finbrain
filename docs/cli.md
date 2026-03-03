@@ -11,7 +11,7 @@ extract_gpay.py <pdf_path> [--output <json_path>] [--quiet]
 ## What It Does
 
 - Reads a Google Pay statement PDF.
-- Extracts transaction records (`date`, `payee`, `amount`, `upiTransactionId`).
+- Extracts transaction records (`date`, `payee`, `type`, `amount`, `upiTransactionId`).
 - Extracts statement period metadata when available (`start`, `end`, `totalSent`, `totalReceived`).
 - Runs verification checks (unless `--quiet` is used).
 - Writes output JSON to the chosen path.
@@ -80,6 +80,7 @@ The CLI creates output directories automatically when needed.
     {
       "date": "01 Aug, 2025 06:20 PM",
       "payee": "NAVEEN KUMAR S",
+      "type": "debit",
       "amount": 630.0,
       "upiTransactionId": "521314926792"
     }

@@ -34,7 +34,7 @@ This document describes the FastAPI service endpoints for Google Pay statement e
 - **Form field:** `statement` (required)
 - **Accepted file type:** `.pdf`
 - **Max upload size:** `10 MB`
-- **Storage behavior:** Uploaded file is processed in-memory/stream style and is not intentionally persisted by API logic.
+- **Storage behavior:** Extracted transactions are persisted to PostgreSQL.
 
 ### Request Example (cURL)
 
@@ -67,6 +67,7 @@ curl -X POST "http://127.0.0.1:8000/extract" \
       {
         "date": "01 Aug, 2025 06:20 PM",
         "payee": "NAVEEN KUMAR S",
+        "type": "debit",
         "amount": 630.0,
         "upiTransactionId": "521314926792"
       }
@@ -124,3 +125,41 @@ Unhandled server errors.
 - `data.transactionPeriod` can be `null` if period metadata is not found in the PDF.
 - `warnings` is a flattened convenience list containing verification failures and warnings.
 - For strict workflows, clients should check `verification.ok`.
+
+## 3) List Transactions
+
+- **Method:** `GET`
+- **Path:** `/transactions`
+- **Purpose:** Read persisted transactions with optional filters.
+
+### Query Parameters
+
+- `start_date` (optional): ISO datetime lower bound for `transaction_date`
+- `end_date` (optional): ISO datetime upper bound for `transaction_date`
+- `payees` (optional, repeatable): exact payee match; multiple values are OR-ed
+- `type` (optional): `credit` or `debit`
+
+### Request Example (cURL)
+
+```bash
+curl -G "http://127.0.0.1:8000/transactions" \
+  --data-urlencode "start_date=2025-08-01T00:00:00" \
+  --data-urlencode "end_date=2025-08-31T23:59:59" \
+  --data-urlencode "payees=NAVEEN KUMAR S" \
+  --data-urlencode "type=debit"
+```
+
+### Success Response `200`
+
+```json
+[
+  {
+    "id": "b5815c93-7c9a-4f73-b2b6-f13dff0f6d2c",
+    "transaction_date": "2025-08-01T18:20:00",
+    "payee": "NAVEEN KUMAR S",
+    "type": "debit",
+    "amount": 630.0,
+    "upi_id": "521314926792"
+  }
+]
+```

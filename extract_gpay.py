@@ -4,7 +4,7 @@ import re
 import sys
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import BinaryIO, Optional
+from typing import BinaryIO, Literal, Optional
 
 import pdfplumber
 
@@ -18,6 +18,7 @@ import pdfplumber
 class Transaction:
     date: str
     payee: str
+    type: Literal["credit", "debit"]
     amount: float
     upiTransactionId: str
 
@@ -126,18 +127,18 @@ def parse_amount(raw: str) -> float:
     return float(raw.replace("₹", "").replace(",", ""))
 
 
-def extract_payee(detail: str) -> tuple[str, str]:
+def extract_payee(detail: str) -> tuple[str, Literal["credit", "debit"]]:
     """
     Given a detail string like 'Paid to NAVEEN KUMAR S', return
     (payee_name, transaction_type).
     """
     if detail.startswith("Paid to "):
-        return detail[8:].strip(), "sent"
+        return detail[8:].strip(), "debit"
     if detail.startswith("Top-up to "):
-        return "Top-up to " + detail[10:].strip(), "top-up"
+        return "Top-up to " + detail[10:].strip(), "debit"
     if detail.startswith("Received from "):
-        return "Received from " + detail[14:].strip(), "received"
-    return detail, "unknown"
+        return detail[14:].strip(), "credit"
+    return detail, "debit"
 
 
 def _parse_transactions_from_lines(
@@ -165,7 +166,7 @@ def _parse_transactions_from_lines(
         m = DATE_DETAIL_RE.match(all_lines[i])
         if m:
             date_str = m.group(1).strip()
-            payee, _ = extract_payee(m.group(2).strip())
+            payee, txn_type = extract_payee(m.group(2).strip())
             amount = parse_amount(m.group(3).strip())
 
             # Next line should contain time + UPI Transaction ID
@@ -184,6 +185,7 @@ def _parse_transactions_from_lines(
                 Transaction(
                     date=full_date,
                     payee=payee,
+                    type=txn_type,
                     amount=amount,
                     upiTransactionId=upi_id,
                 )
@@ -284,10 +286,9 @@ def verify(
         sent = [
             t
             for t in transactions
-            if not t.payee.startswith("Top-up to")
-            and not t.payee.startswith("Received from")
+            if t.type == "debit" and not t.payee.startswith("Top-up to")
         ]
-        received = [t for t in transactions if t.payee.startswith("Received from")]
+        received = [t for t in transactions if t.type == "credit"]
         topups = [t for t in transactions if t.payee.startswith("Top-up to")]
 
         sent_total = sum(t.amount for t in sent)

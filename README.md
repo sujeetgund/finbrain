@@ -9,9 +9,10 @@ The extractor parses transaction lines, captures UPI transaction IDs, and verifi
 The project also exposes an API service for statement extraction.
 
 - Endpoint: `POST /extract`
+- Endpoint: `GET /transactions`
 - Upload field: `statement` (`multipart/form-data`)
 - Max file size: `10 MB`
-- Behavior: parses uploaded PDF in-memory/stream mode (no intentional file persistence)
+- Behavior: parses uploaded PDF and persists extracted transactions in PostgreSQL
 
 Start API server:
 
@@ -40,6 +41,7 @@ curl -X POST "http://127.0.0.1:8000/extract" \
 ## Features
 
 - Extracts transactions into JSON (`date`, `payee`, `amount`, `upiTransactionId`)
+- Adds `type` as `credit`/`debit` (`credit` when source label contains `Received from`)
 - Captures statement period (`start`, `end`, `totalSent`, `totalReceived`) when present
 - Verifies UPI ID presence and uniqueness
 - Reconciles extracted totals with statement header totals
@@ -49,6 +51,7 @@ curl -X POST "http://127.0.0.1:8000/extract" \
 
 - Python 3.12+ (or `uv`, recommended)
 - Project dependency: `pdfplumber` (installed via project setup)
+- PostgreSQL connection string via `DATABASE_URL`
 
 ## Quick Start (uv recommended)
 
@@ -56,6 +59,8 @@ From the project root:
 
 ```powershell
 uv sync
+set DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/finbrain
+uv run alembic upgrade head
 uv run extract_gpay.py data\gpay_statement.pdf
 ```
 
@@ -137,6 +142,7 @@ Generated JSON shape:
     {
       "date": "01 Aug, 2025 06:20 PM",
       "payee": "NAVEEN KUMAR S",
+      "type": "debit",
       "amount": 630.0,
       "upiTransactionId": "521314926792"
     }
@@ -166,18 +172,29 @@ Exit codes:
 ## Project Structure
 
 ```text
-.
+finbrain
+├─ alembic/
+│  ├─ versions/
+│  ├─ env.py
+│  └─ script.py.mako
+├─ alembic.ini
+├─ config.py
+├─ db/
+│  ├─ base.py
+│  └─ session.py
 ├─ extract_gpay.py
 ├─ main.py
+├─ models/
+│  └─ transaction.py
+├─ pyproject.toml
 ├─ schemas.py
-├─ data/
 ├─ docs/
 │  ├─ api-endpoints.md
 │  └─ cli.md
 ├─ output/
 └─ scripts/
-	 ├─ extract-gpay.ps1
-	 └─ extract-gpay.sh
+   ├─ extract-gpay.ps1
+   └─ extract-gpay.sh
 ```
 
 ## Troubleshooting

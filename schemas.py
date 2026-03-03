@@ -1,9 +1,17 @@
+from datetime import datetime
+from decimal import Decimal
+from typing import Literal
+from uuid import UUID
+
 from pydantic import BaseModel, Field
 
 
 class TransactionModel(BaseModel):
     date: str = Field(description="Transaction date and time from statement")
     payee: str = Field(description="Recipient/sender label extracted from statement")
+    type: Literal["credit", "debit"] = Field(
+        description="Transaction type derived from payee label"
+    )
     amount: float = Field(description="Transaction amount")
     upiTransactionId: str = Field(description="UPI transaction identifier")
 
@@ -51,3 +59,12 @@ class ExtractResponseModel(BaseModel):
 
 class ErrorResponseModel(BaseModel):
     detail: str
+
+
+class StoredTransactionModel(BaseModel):
+    id: UUID = Field(description="Unique transaction identifier")
+    transaction_date: datetime = Field(description="Extracted transaction timestamp")
+    payee: str = Field(description="Normalized payee name")
+    type: Literal["credit", "debit"] = Field(description="Transaction type")
+    amount: Decimal = Field(description="Transaction amount")
+    upi_id: str = Field(description="UPI transaction identifier")
