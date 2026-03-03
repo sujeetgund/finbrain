@@ -37,6 +37,7 @@ curl -X POST "http://127.0.0.1:8000/extract" \
 
 - API endpoints: [docs/api-endpoints.md](docs/api-endpoints.md)
 - CLI guide: [docs/cli.md](docs/cli.md)
+- Database guide: [docs/database.md](docs/database.md)
 
 ## Features
 
@@ -189,8 +190,6 @@ finbrain
 ├─ pyproject.toml
 ├─ schemas.py
 ├─ docs/
-│  ├─ api-endpoints.md
-│  └─ cli.md
 ├─ output/
 └─ scripts/
    ├─ extract-gpay.ps1
@@ -201,4 +200,5 @@ finbrain
 
 - **No transactions extracted**: confirm the PDF is a Google Pay statement format supported by this parser.
 - **Verification mismatches**: review top-ups/received entries in output and compare with statement period totals.
+- **Duplicate imports**: `/extract` skips rows whose `upi_id` already exists and inserts only new rows.
 - **Dependency errors**: re-run `uv sync` (or reinstall via pip environment setup).

@@ -1,10 +1,13 @@
 from datetime import datetime
 from decimal import Decimal
+import re
 from typing import Literal
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from extract_gpay import parse_transactions_from_file, verify
@@ -22,6 +25,7 @@ from schemas import (
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 ALLOWED_CONTENT_TYPES = {"application/pdf", "application/octet-stream"}
+DUPLICATE_UPI_REGEX = re.compile(r"Key \(upi_id\)=\((?P<upi_id>[^)]+)\) already exists")
 
 app = FastAPI(
     title="finbrain",
@@ -49,6 +53,53 @@ def _get_upload_size(file_obj) -> int:
     return size
 
 
+def _extract_duplicate_upi_id(error_detail: str | None) -> str | None:
+    if not error_detail:
+        return None
+
+    match = DUPLICATE_UPI_REGEX.search(error_detail)
+    if not match:
+        return None
+
+    return match.group("upi_id")
+
+
+def _raise_persistence_http_error(exc: SQLAlchemyError) -> None:
+    if isinstance(exc, IntegrityError):
+        origin = exc.orig
+        diagnostic = getattr(origin, "diag", None)
+        constraint_name = getattr(diagnostic, "constraint_name", None)
+        message_detail = getattr(diagnostic, "message_detail", None)
+
+        if constraint_name == "uq_transactions_upi_id":
+            duplicate_upi_id = _extract_duplicate_upi_id(message_detail)
+            if duplicate_upi_id:
+                detail = f"Duplicate transaction detected: upi_id '{duplicate_upi_id}' already exists"
+            else:
+                detail = "Duplicate transaction detected: upi_id already exists"
+
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=detail,
+            ) from exc
+
+        if constraint_name == "ck_transactions_type_valid":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid transaction type. Allowed values are 'credit' and 'debit'",
+            ) from exc
+
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Transaction persistence failed due to a database integrity constraint",
+        ) from exc
+
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Failed to persist transactions",
+    ) from exc
+
+
 @app.get("/health")
 def health() -> dict:
     return {"status": "ok", "project": "finbrain"}
@@ -59,6 +110,7 @@ def health() -> dict:
     response_model=ExtractResponseModel,
     responses={
         400: {"model": ErrorResponseModel},
+        409: {"model": ErrorResponseModel},
         413: {"model": ErrorResponseModel},
         422: {"model": ErrorResponseModel},
         500: {"model": ErrorResponseModel},
@@ -106,7 +158,7 @@ def extract_gpay_statement(
 
     verification_result = verify(transactions, period)
 
-    db_transactions: list[TransactionEntity] = []
+    rows_to_insert: list[dict] = []
     for transaction in transactions:
         try:
             transaction_date = _parse_statement_datetime(transaction.date)
@@ -116,25 +168,33 @@ def extract_gpay_statement(
                 detail=str(exc),
             ) from exc
 
-        db_transactions.append(
-            TransactionEntity(
-                transaction_date=transaction_date,
-                payee=transaction.payee,
-                type=transaction.type,
-                amount=Decimal(str(transaction.amount)),
-                upi_id=transaction.upiTransactionId,
-            )
+        rows_to_insert.append(
+            {
+                "id": uuid4(),
+                "transaction_date": transaction_date,
+                "payee": transaction.payee,
+                "type": transaction.type,
+                "amount": Decimal(str(transaction.amount)),
+                "upi_id": transaction.upiTransactionId,
+            }
         )
 
+    inserted_count = 0
+    skipped_count = 0
     try:
-        db.add_all(db_transactions)
-        db.commit()
+        if rows_to_insert:
+            insert_statement = insert(TransactionEntity).values(rows_to_insert)
+            insert_statement = insert_statement.on_conflict_do_nothing(
+                index_elements=[TransactionEntity.upi_id]
+            )
+            insert_statement = insert_statement.returning(TransactionEntity.upi_id)
+            result = db.execute(insert_statement)
+            inserted_count = len(result.scalars().all())
+            skipped_count = len(rows_to_insert) - inserted_count
+            db.commit()
     except SQLAlchemyError as exc:
         db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to persist transactions: {exc}",
-        ) from exc
+        _raise_persistence_http_error(exc)
 
     payload = ExtractionPayloadModel(
         transactionPeriod=(
@@ -168,6 +228,10 @@ def extract_gpay_statement(
     )
 
     top_level_warnings = [*verification_result.failed, *verification_result.warnings]
+    if skipped_count:
+        top_level_warnings.append(
+            f"Skipped {skipped_count} duplicate transaction(s) based on existing upi_id"
+        )
 
     return ExtractResponseModel(
         project="finbrain",

@@ -35,6 +35,8 @@ This document describes the FastAPI service endpoints for Google Pay statement e
 - **Accepted file type:** `.pdf`
 - **Max upload size:** `10 MB`
 - **Storage behavior:** Extracted transactions are persisted to PostgreSQL.
+- **DB constraints:** `upi_id` must be unique and `type` must be one of `credit`/`debit`.
+- **Duplicate handling:** rows with duplicate `upi_id` are skipped; only new rows are inserted.
 
 ### Request Example (cURL)
 
@@ -48,12 +50,14 @@ curl -X POST "http://127.0.0.1:8000/extract" \
 ### Success Response `200`
 
 > The API returns `200` even when verification checks fail, and includes those issues under `warnings` and `verification.failed`.
+> If duplicate `upi_id` rows are detected, they are skipped and a warning is added.
 
 ```json
 {
   "project": "finbrain",
   "warnings": [
-    "Sent total mismatch: extracted ₹1,000.00 vs PDF header ₹900.00 (diff: ₹100.00)"
+    "Sent total mismatch: extracted ₹1,000.00 vs PDF header ₹900.00 (diff: ₹100.00)",
+    "Skipped 3 duplicate transaction(s) based on existing upi_id"
   ],
   "data": {
     "transactionPeriod": {
@@ -116,9 +120,23 @@ Returned when PDF parsing fails.
 }
 ```
 
+Can also be returned when persisted data violates semantic domain constraints (for example invalid transaction `type`).
+
+#### `409 Conflict`
+
+Returned when insertion conflicts with a database integrity constraint that cannot be handled by duplicate-skipping.
+
+```json
+{
+  "detail": "Transaction persistence failed due to a database integrity constraint"
+}
+```
+
 #### `500 Internal Server Error`
 
 Unhandled server errors.
+
+Persistence errors are sanitized and do not expose raw SQL statements or bound parameter dumps.
 
 ## Notes for Clients
 
