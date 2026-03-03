@@ -1,5 +1,5 @@
 [project]
-name = "transaction-extractor"
+name = "finbrain"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
@@ -10,6 +10,7 @@ dependencies = [
     "langchain-google-genai>=4.2.1",
     "langchain-groq>=1.1.2",
     "pdfplumber>=0.11.9",
+    "python-multipart>=0.0.20",
     "sqlalchemy>=2.0.48",
     "uvicorn>=0.41.0",
 ]

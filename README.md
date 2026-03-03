@@ -1,8 +1,41 @@
-# Transaction Extractor (Google Pay PDF)
+# finbrain (Google Pay Statement Extractor)
 
 Extract transactions from a Google Pay statement PDF into clean, structured JSON.
 
 The extractor parses transaction lines, captures UPI transaction IDs, and verifies extracted totals against statement header totals.
+
+## FastAPI Service
+
+The project also exposes an API service for statement extraction.
+
+- Endpoint: `POST /extract`
+- Upload field: `statement` (`multipart/form-data`)
+- Max file size: `10 MB`
+- Behavior: parses uploaded PDF in-memory/stream mode (no intentional file persistence)
+
+Start API server:
+
+```powershell
+uv run uvicorn main:app --reload
+```
+
+Open docs:
+
+- Swagger UI: `http://127.0.0.1:8000/docs`
+- ReDoc: `http://127.0.0.1:8000/redoc`
+
+Example request:
+
+```bash
+curl -X POST "http://127.0.0.1:8000/extract" \
+  -H "accept: application/json" \
+  -F "statement=@data/gpay_statement.pdf;type=application/pdf"
+```
+
+## Documentation
+
+- API endpoints: [docs/api-endpoints.md](docs/api-endpoints.md)
+- CLI guide: [docs/cli.md](docs/cli.md)
 
 ## Features
 
@@ -85,6 +118,8 @@ Arguments:
 - `--output`, `-o`: output JSON file path (default: `output/<pdf_name>.json`)
 - `--quiet`, `-q`: suppress verification output
 
+For complete CLI documentation (commands, exit codes, troubleshooting), see [docs/cli.md](docs/cli.md).
+
 ## Output Format
 
 Generated JSON shape:
@@ -133,7 +168,12 @@ Exit codes:
 ```text
 .
 ├─ extract_gpay.py
+├─ main.py
+├─ schemas.py
 ├─ data/
+├─ docs/
+│  ├─ api-endpoints.md
+│  └─ cli.md
 ├─ output/
 └─ scripts/
 	 ├─ extract-gpay.ps1

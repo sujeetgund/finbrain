@@ -4,7 +4,7 @@ import re
 import sys
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Optional
+from typing import BinaryIO, Optional
 
 import pdfplumber
 
@@ -12,6 +12,7 @@ import pdfplumber
 # ---------------------------------------------------------------------------
 # Data classes
 # ---------------------------------------------------------------------------
+
 
 @dataclass
 class Transaction:
@@ -40,7 +41,9 @@ class ExtractionResult:
 # PDF text extraction (character-level with gap-based spacing)
 # ---------------------------------------------------------------------------
 
-Y_TOLERANCE = 3    # pixels – characters within this vertical distance are on the same line
+Y_TOLERANCE = (
+    3  # pixels – characters within this vertical distance are on the same line
+)
 X_GAP_THRESHOLD = 2  # pixels – horizontal gap larger than this inserts a space
 
 
@@ -137,18 +140,12 @@ def extract_payee(detail: str) -> tuple[str, str]:
     return detail, "unknown"
 
 
-def parse_transactions(pdf_path: str) -> tuple[list[Transaction], Optional[TransactionPeriod]]:
-    """
-    Open a Google Pay PDF statement and extract all transactions plus
-    the statement period metadata.
-    """
+def _parse_transactions_from_lines(
+    all_lines: list[str],
+) -> tuple[list[Transaction], Optional[TransactionPeriod]]:
+    """Parse transaction and period data from extracted statement lines."""
     transactions: list[Transaction] = []
     period: Optional[TransactionPeriod] = None
-
-    with pdfplumber.open(pdf_path) as pdf:
-        all_lines: list[str] = []
-        for page in pdf.pages:
-            all_lines.extend(extract_lines_from_page(page))
 
     # First pass: look for the period header
     for line in all_lines:
@@ -183,20 +180,51 @@ def parse_transactions(pdf_path: str) -> tuple[list[Transaction], Optional[Trans
 
             full_date = f"{date_str} {time_str}" if time_str else date_str
 
-            transactions.append(Transaction(
-                date=full_date,
-                payee=payee,
-                amount=amount,
-                upiTransactionId=upi_id,
-            ))
+            transactions.append(
+                Transaction(
+                    date=full_date,
+                    payee=payee,
+                    amount=amount,
+                    upiTransactionId=upi_id,
+                )
+            )
         i += 1
 
     return transactions, period
 
 
+def parse_transactions_from_file(
+    pdf_file: BinaryIO,
+) -> tuple[list[Transaction], Optional[TransactionPeriod]]:
+    """
+    Extract transactions from a file-like PDF object.
+
+    The caller is responsible for passing a readable binary stream positioned
+    at the beginning of the PDF.
+    """
+    with pdfplumber.open(pdf_file) as pdf:
+        all_lines: list[str] = []
+        for page in pdf.pages:
+            all_lines.extend(extract_lines_from_page(page))
+
+    return _parse_transactions_from_lines(all_lines)
+
+
+def parse_transactions(
+    pdf_path: str,
+) -> tuple[list[Transaction], Optional[TransactionPeriod]]:
+    """
+    Open a Google Pay PDF statement and extract all transactions plus
+    the statement period metadata.
+    """
+    with open(pdf_path, "rb") as f:
+        return parse_transactions_from_file(f)
+
+
 # ---------------------------------------------------------------------------
 # Verification
 # ---------------------------------------------------------------------------
+
 
 class VerificationResult:
     def __init__(self):
@@ -213,26 +241,34 @@ class VerificationResult:
         for msg in self.passed:
             lines.append(f"  ✓ PASS  {msg}")
         for msg in self.warnings:
-            lines.append(f"  ⚠ WARN  {msg}")
+            lines.append(f"  ! WARN  {msg}")
         for msg in self.failed:
             lines.append(f"  ✗ FAIL  {msg}")
         lines.append("=" * 60)
-        status = "ALL CHECKS PASSED" if self.ok else f"{len(self.failed)} CHECK(S) FAILED"
+        status = (
+            "ALL CHECKS PASSED" if self.ok else f"{len(self.failed)} CHECK(S) FAILED"
+        )
         lines.append(f"  {status}")
         lines.append("=" * 60)
         return "\n".join(lines)
 
 
-def verify(transactions: list[Transaction], period: Optional[TransactionPeriod]) -> VerificationResult:
+def verify(
+    transactions: list[Transaction], period: Optional[TransactionPeriod]
+) -> VerificationResult:
     """Run verification checks on the extracted data."""
     result = VerificationResult()
 
     # 1. Check all transactions have UPI IDs
     missing_upi = [t for t in transactions if not t.upiTransactionId]
     if missing_upi:
-        result.failed.append(f"{len(missing_upi)} transaction(s) missing UPI Transaction ID")
+        result.failed.append(
+            f"{len(missing_upi)} transaction(s) missing UPI Transaction ID"
+        )
     else:
-        result.passed.append(f"All {len(transactions)} transactions have UPI Transaction IDs")
+        result.passed.append(
+            f"All {len(transactions)} transactions have UPI Transaction IDs"
+        )
 
     # 2. Check UPI ID uniqueness
     upi_ids = [t.upiTransactionId for t in transactions if t.upiTransactionId]
@@ -245,8 +281,12 @@ def verify(transactions: list[Transaction], period: Optional[TransactionPeriod])
 
     # 3. Reconcile totals against PDF header (if period info available)
     if period:
-        sent = [t for t in transactions
-                if not t.payee.startswith("Top-up to") and not t.payee.startswith("Received from")]
+        sent = [
+            t
+            for t in transactions
+            if not t.payee.startswith("Top-up to")
+            and not t.payee.startswith("Received from")
+        ]
         received = [t for t in transactions if t.payee.startswith("Received from")]
         topups = [t for t in transactions if t.payee.startswith("Top-up to")]
 
@@ -282,7 +322,9 @@ def verify(transactions: list[Transaction], period: Optional[TransactionPeriod])
             f"{len(received)} received (₹{received_total:,.2f})"
         )
     else:
-        result.warnings.append("No transaction period header found in PDF — skipping totals reconciliation")
+        result.warnings.append(
+            "No transaction period header found in PDF — skipping totals reconciliation"
+        )
 
     return result
 
@@ -291,7 +333,10 @@ def verify(transactions: list[Transaction], period: Optional[TransactionPeriod])
 # JSON output
 # ---------------------------------------------------------------------------
 
-def build_output(transactions: list[Transaction], period: Optional[TransactionPeriod]) -> dict:
+
+def build_output(
+    transactions: list[Transaction], period: Optional[TransactionPeriod]
+) -> dict:
     """Build the final JSON-serializable dict."""
     period_dict = asdict(period) if period else {}
     return {
@@ -305,6 +350,7 @@ def build_output(transactions: list[Transaction], period: Optional[TransactionPe
 # CLI
 # ---------------------------------------------------------------------------
 
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Extract transactions from a Google Pay PDF statement into JSON.",
@@ -314,12 +360,14 @@ def parse_args() -> argparse.Namespace:
         help="Path to the Google Pay PDF statement",
     )
     parser.add_argument(
-        "--output", "-o",
+        "--output",
+        "-o",
         default=None,
         help="Output JSON file path (default: output/<pdf_name>.json)",
     )
     parser.add_argument(
-        "--quiet", "-q",
+        "--quiet",
+        "-q",
         action="store_true",
         help="Suppress verification output",
     )

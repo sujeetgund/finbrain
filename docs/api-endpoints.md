@@ -1,0 +1,126 @@
+# finbrain API Endpoints
+
+This document describes the FastAPI service endpoints for Google Pay statement extraction.
+
+## Base Information
+
+- Project: `finbrain`
+- Framework: FastAPI
+- Default local URL: `http://127.0.0.1:8000`
+- Interactive docs:
+  - Swagger UI: `/docs`
+  - ReDoc: `/redoc`
+
+## 1) Health Check
+
+- **Method:** `GET`
+- **Path:** `/health`
+- **Purpose:** Quick availability check.
+
+### Response `200`
+
+```json
+{
+  "status": "ok",
+  "project": "finbrain"
+}
+```
+
+## 2) Extract Google Pay Statement
+
+- **Method:** `POST`
+- **Path:** `/extract`
+- **Consumes:** `multipart/form-data`
+- **Form field:** `statement` (required)
+- **Accepted file type:** `.pdf`
+- **Max upload size:** `10 MB`
+- **Storage behavior:** Uploaded file is processed in-memory/stream style and is not intentionally persisted by API logic.
+
+### Request Example (cURL)
+
+```bash
+curl -X POST "http://127.0.0.1:8000/extract" \
+  -H "accept: application/json" \
+  -H "Content-Type: multipart/form-data" \
+  -F "statement=@data/gpay_statement.pdf;type=application/pdf"
+```
+
+### Success Response `200`
+
+> The API returns `200` even when verification checks fail, and includes those issues under `warnings` and `verification.failed`.
+
+```json
+{
+  "project": "finbrain",
+  "warnings": [
+    "Sent total mismatch: extracted ₹1,000.00 vs PDF header ₹900.00 (diff: ₹100.00)"
+  ],
+  "data": {
+    "transactionPeriod": {
+      "start": "01 August 2025",
+      "end": "31 January 2026",
+      "totalSent": 782334.17,
+      "totalReceived": 101.0
+    },
+    "totalTransactions": 123,
+    "transactions": [
+      {
+        "date": "01 Aug, 2025 06:20 PM",
+        "payee": "NAVEEN KUMAR S",
+        "amount": 630.0,
+        "upiTransactionId": "521314926792"
+      }
+    ]
+  },
+  "verification": {
+    "ok": false,
+    "passed": ["All 123 transactions have UPI Transaction IDs"],
+    "failed": [
+      "Sent total mismatch: extracted ₹1,000.00 vs PDF header ₹900.00 (diff: ₹100.00)"
+    ],
+    "warnings": []
+  }
+}
+```
+
+### Validation and Error Responses
+
+#### `400 Bad Request`
+
+Returned when uploaded file is not a PDF or when metadata/stream is unreadable.
+
+```json
+{
+  "detail": "Only .pdf files are accepted"
+}
+```
+
+#### `413 Request Entity Too Large`
+
+Returned when uploaded file size exceeds `10 MB`.
+
+```json
+{
+  "detail": "File too large. Maximum supported size is 10 MB"
+}
+```
+
+#### `422 Unprocessable Entity`
+
+Returned when PDF parsing fails.
+
+```json
+{
+  "detail": "Failed to parse statement PDF: <parser error message>"
+}
+```
+
+#### `500 Internal Server Error`
+
+Unhandled server errors.
+
+## Notes for Clients
+
+- `data.transactionPeriod` can be `null` if period metadata is not found in the PDF.
+- `warnings` is a flattened convenience list containing verification failures and warnings.
+- For strict workflows, clients should check `verification.ok`.
