@@ -1,0 +1,147 @@
+# Transaction Extractor (Google Pay PDF)
+
+Extract transactions from a Google Pay statement PDF into clean, structured JSON.
+
+The extractor parses transaction lines, captures UPI transaction IDs, and verifies extracted totals against statement header totals.
+
+## Features
+
+- Extracts transactions into JSON (`date`, `payee`, `amount`, `upiTransactionId`)
+- Captures statement period (`start`, `end`, `totalSent`, `totalReceived`) when present
+- Verifies UPI ID presence and uniqueness
+- Reconciles extracted totals with statement header totals
+- Returns exit code `2` when extraction succeeds but verification fails
+
+## Requirements
+
+- Python 3.12+ (or `uv`, recommended)
+- Project dependency: `pdfplumber` (installed via project setup)
+
+## Quick Start (uv recommended)
+
+From the project root:
+
+```powershell
+uv sync
+uv run extract_gpay.py data\gpay_statement.pdf
+```
+
+Expected output:
+
+- JSON file at `output/gpay_statement.json` (default path pattern: `output/<pdf_name>.json`)
+- Verification report printed to terminal (unless quiet mode is used)
+
+## Installation
+
+### Option 1: uv (recommended)
+
+```powershell
+uv sync
+```
+
+### Option 2: pip + virtual environment
+
+```powershell
+python -m venv .venv
+.venv\Scripts\activate
+pip install -e .
+```
+
+## Usage
+
+### Direct script
+
+```powershell
+uv run extract_gpay.py data\gpay_statement.pdf
+uv run extract_gpay.py data\gpay_statement.pdf --output output\custom.json
+uv run extract_gpay.py data\gpay_statement.pdf --quiet
+```
+
+### Windows PowerShell wrapper
+
+```powershell
+.\scripts\extract-gpay.ps1 data\gpay_statement.pdf
+.\scripts\extract-gpay.ps1 data\gpay_statement.pdf -Output output\custom.json
+.\scripts\extract-gpay.ps1 data\gpay_statement.pdf -Quiet
+```
+
+### Bash wrapper (Git Bash / WSL)
+
+```bash
+bash ./scripts/extract-gpay.sh data/gpay_statement.pdf
+bash ./scripts/extract-gpay.sh data/gpay_statement.pdf --output output/custom.json
+bash ./scripts/extract-gpay.sh data/gpay_statement.pdf --quiet
+```
+
+## CLI Reference
+
+```text
+extract_gpay.py <pdf_path> [--output <json_path>] [--quiet]
+```
+
+Arguments:
+
+- `pdf_path` (required): path to the Google Pay PDF statement
+- `--output`, `-o`: output JSON file path (default: `output/<pdf_name>.json`)
+- `--quiet`, `-q`: suppress verification output
+
+## Output Format
+
+Generated JSON shape:
+
+```json
+{
+  "transactionPeriod": {
+    "start": "01 August 2025",
+    "end": "31 January 2026",
+    "totalSent": 782334.17,
+    "totalReceived": 101.0
+  },
+  "totalTransactions": 123,
+  "transactions": [
+    {
+      "date": "01 Aug, 2025 06:20 PM",
+      "payee": "NAVEEN KUMAR S",
+      "amount": 630.0,
+      "upiTransactionId": "521314926792"
+    }
+  ]
+}
+```
+
+Notes:
+
+- `transactionPeriod` is an empty object if period metadata is not detected in the PDF
+- `amount` values are numeric (`float`)
+
+## Verification and Exit Codes
+
+When not using `--quiet`, the script runs verification checks:
+
+- All transactions include UPI transaction IDs
+- UPI transaction IDs are unique
+- Extracted sent/received totals reconcile with statement header totals (if period header exists)
+
+Exit codes:
+
+- `0`: extraction succeeded (and verification passed, if enabled)
+- `1`: invalid input (missing file, wrong extension, etc.)
+- `2`: extraction succeeded but verification failed
+
+## Project Structure
+
+```text
+.
+├─ extract_gpay.py
+├─ data/
+├─ output/
+└─ scripts/
+	 ├─ extract-gpay.ps1
+	 └─ extract-gpay.sh
+```
+
+## Troubleshooting
+
+- **No transactions extracted**: confirm the PDF is a Google Pay statement format supported by this parser.
+- **Verification mismatches**: review top-ups/received entries in output and compare with statement period totals.
+- **Dependency errors**: re-run `uv sync` (or reinstall via pip environment setup).
