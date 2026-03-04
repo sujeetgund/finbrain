@@ -1,8 +1,39 @@
-# finbrain (Google Pay Statement Extractor)
+# finbrain — AI-Native Transaction Intelligence for Google Pay Statements
 
-Extract transactions from a Google Pay statement PDF into clean, structured JSON.
+finbrain transforms Google Pay statement PDFs into high-fidelity, analytics-ready transaction data.
 
-The extractor parses transaction lines, captures UPI transaction IDs, and verifies extracted totals against statement header totals.
+It combines robust PDF parsing, strict verification, LLM-powered categorization, and semantic QA to turn static statements into a queryable financial intelligence layer.
+
+## Problem Statement
+
+Digital wallet statements are usually delivered as PDFs, which are difficult to query, aggregate, or analyze programmatically. Manual categorization and monthly spend analysis are repetitive and error-prone.
+
+## Objectives
+
+- Convert Google Pay statement PDFs into structured, validated transaction data.
+- Provide a backend API for extraction, review, semantic retrieval, and question answering.
+- Support scalable post-processing with asynchronous embedding jobs for semantic finance use cases.
+
+## Proposed Solution
+
+`finbrain` combines deterministic PDF parsing with LLM-powered categorization and semantic QA:
+
+- Parse statement transactions and validate extracted totals against statement headers.
+- Label transactions into canonical spending categories.
+- Store records in PostgreSQL with extraction-run scoping and durable embedding job queues.
+- Enable semantic question answering over transaction history using vector search + LLM reasoning.
+
+## How Extraction Works
+
+Google Pay statement PDFs store text as positioned glyphs (characters with x/y coordinates), not as semantic tables with explicit spaces. In many PDFs, a naive `extract_text()` call can collapse adjacent words (for example, payee names) because spacing is visual rather than encoded as space characters.
+
+This project uses character-level extraction with `pdfplumber`:
+
+- Reads each character with its position.
+- Groups characters into lines by y-coordinate.
+- Reconstructs spaces when the horizontal gap between consecutive characters exceeds a threshold (`2` pixels).
+
+This approach preserves names and transaction fields more reliably for downstream parsing and validation.
 
 ## FastAPI Service
 
@@ -44,25 +75,100 @@ curl -X POST "http://127.0.0.1:8000/extract" \
 ## Architecture
 
 ```mermaid
-flowchart LR
-  U[User / Client] --> A[FastAPI Service]
-  A --> E[POST /extract]
-  A --> C[POST /transactions/categories]
-  A --> Q[POST /qa]
+flowchart TB
+  User["User / App"] <--> API["FastAPI Service"]
 
-  E --> P[PDF Parser + Verification]
-  E --> L[LLM Category Labeling]
-  P --> T[(transactions)]
-  L --> T
-  E --> R[(extraction_runs)]
+  subgraph Extraction ["Extraction Pipeline"]
+    direction TB
+    E["POST /extract"]
+    P["PDF Parsing and Verification"]
+    L["LLM Category Labeling"]
 
-  C --> T
-  C --> J[(embedding_jobs)]
-  J --> W[Background Embedding Worker]
-  W --> T
+    subgraph DB1 ["Datastore"]
+      direction LR
+      XRUN[(extraction_runs)]
+      T1[(transactions)]
+    end
 
-  Q --> S[Constraint Extraction + Semantic Retrieval]
-  S --> T
+    E -->|parse + verify| P
+    E -->|categorize transactions| L
+    E -->|create extraction run| XRUN
+    P -->|validated rows| T1
+    L -->|category labels| T1
+  end
+
+  subgraph Review ["User Review and Embedding Pipeline"]
+    direction TB
+    C["POST /transactions/categories"]
+    W["Background Embedding Worker"]
+
+    subgraph DB2 ["Datastore"]
+      direction LR
+      J[(embedding_jobs)]
+      T2[(transactions)]
+    end
+
+    C -->|apply category corrections| T2
+    C -->|enqueue embedding jobs| J
+    J -->|process pending jobs| W
+    W -->|persist embeddings| T2
+  end
+
+  subgraph QA ["Semantic Question Answering Pipeline"]
+    direction TB
+    Q["POST /qa"]
+    S["Constraint Extraction and Vector Retrieval"]
+    A["LLM Answer Synthesis"]
+
+    subgraph DB3 ["Datastore"]
+      T3[(transactions)]
+    end
+
+    Q -->|parse question intent| S
+    S -->|retrieve semantic matches| T3
+    S -->|build answer context| A
+  end
+
+  API -->|route| E
+  API -->|route| C
+  API -->|route| Q
+```
+
+## Database Diagram
+
+```mermaid
+erDiagram
+  EXTRACTION_RUNS ||--o{ TRANSACTIONS : contains
+  TRANSACTIONS ||--o| EMBEDDING_JOBS : queues
+
+  EXTRACTION_RUNS {
+    uuid id PK
+    timestamptz created_at
+  }
+
+  TRANSACTIONS {
+    uuid id PK
+    uuid extraction_id FK
+    timestamp transaction_date
+    string payee
+    string type
+    string category
+    numeric amount
+    string upi_id
+    vector embedding
+  }
+
+  EMBEDDING_JOBS {
+    uuid id PK
+    uuid transaction_id FK
+    string status
+    int attempts
+    text last_error
+    timestamptz created_at
+    timestamptz updated_at
+    timestamptz started_at
+    timestamptz completed_at
+  }
 ```
 
 ## API Sequence
@@ -110,6 +216,25 @@ sequenceDiagram
 - Project dependency: `pdfplumber` (installed via project setup)
 - PostgreSQL connection string via `DATABASE_URL`
 - Google API key via `GOOGLE_API_KEY` (Gemini categorization, embeddings, QA)
+
+## Getting the Statement PDF (Google Pay)
+
+Tested against Google Pay Android version `317.1.1`.
+
+### Export statement PDF
+
+1. Open Google Pay.
+2. Go to **See Transaction History**.
+3. Tap **See All** next to Transaction History.
+4. In the top search bar area, open the menu (`...`) and choose **Get Statement**.
+5. Select **Last Six Months** and continue to download.
+
+### Check app version
+
+1. Open Google Pay.
+2. Tap your profile photo (bottom-right).
+3. Go to **Settings**.
+4. Open **About** to view the app version.
 
 ## Quick Start (uv recommended)
 
@@ -256,11 +381,11 @@ Notes:
 
 ## Verification and Exit Codes
 
-When not using `--quiet`, the script runs verification checks:
+When not using `--quiet`, the script applies three verification checks:
 
-- All transactions include UPI transaction IDs
-- UPI transaction IDs are unique
-- Extracted sent/received totals reconcile with statement header totals (if period header exists)
+- **Totals reconciliation:** compares extracted sent and received sums against the corresponding totals printed in the statement header. A paisa-level match across many rows is a strong signal that extraction is complete and not double-counted.
+- **UPI ID uniqueness:** ensures each transaction has a unique UPI Transaction ID.
+- **Completeness:** confirms every extracted transaction includes a UPI Transaction ID.
 
 Exit codes:
 
@@ -308,3 +433,14 @@ finbrain
 - **Duplicate imports**: `/extract` skips duplicate rows for the same extraction run (`extraction_id` + `upi_id`).
 - **LLM errors**: ensure `GOOGLE_API_KEY` is configured for category labeling, embeddings, and QA.
 - **Dependency errors**: re-run `uv sync` (or reinstall via pip environment setup).
+
+## Author
+
+[![Sujeet Gund](https://github.com/sujeetgund.png?size=120)](https://github.com/sujeetgund)
+
+**Sujeet Gund**  
+GitHub: [github.com/sujeetgund](https://github.com/sujeetgund)
+
+## License
+
+This project is licensed under the MIT License.
