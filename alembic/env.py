@@ -5,6 +5,8 @@ from sqlalchemy import engine_from_config, pool
 
 from config import settings
 from db.base import Base
+from models import embedding_job  # noqa: F401
+from models import extraction_run  # noqa: F401
 from models import transaction  # noqa: F401
 
 config = context.config

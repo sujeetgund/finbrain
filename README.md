@@ -10,9 +10,11 @@ The project also exposes an API service for statement extraction.
 
 - Endpoint: `POST /extract`
 - Endpoint: `GET /transactions`
+- Endpoint: `POST /transactions/categories`
+- Endpoint: `POST /qa`
 - Upload field: `statement` (`multipart/form-data`)
 - Max file size: `10 MB`
-- Behavior: parses uploaded PDF and persists extracted transactions in PostgreSQL
+- Behavior: parses uploaded PDF, labels transaction categories using LLM, persists in PostgreSQL
 
 Start API server:
 
@@ -39,13 +41,67 @@ curl -X POST "http://127.0.0.1:8000/extract" \
 - CLI guide: [docs/cli.md](docs/cli.md)
 - Database guide: [docs/database.md](docs/database.md)
 
+## Architecture
+
+```mermaid
+flowchart LR
+  U[User / Client] --> A[FastAPI Service]
+  A --> E[POST /extract]
+  A --> C[POST /transactions/categories]
+  A --> Q[POST /qa]
+
+  E --> P[PDF Parser + Verification]
+  E --> L[LLM Category Labeling]
+  P --> T[(transactions)]
+  L --> T
+  E --> R[(extraction_runs)]
+
+  C --> T
+  C --> J[(embedding_jobs)]
+  J --> W[Background Embedding Worker]
+  W --> T
+
+  Q --> S[Constraint Extraction + Semantic Retrieval]
+  S --> T
+```
+
+## API Sequence
+
+```mermaid
+sequenceDiagram
+  participant Client
+  participant API as FastAPI
+  participant DB as PostgreSQL
+  participant Worker as Embedding Worker
+
+  Client->>API: POST /extract (statement.pdf)
+  API->>DB: Insert extraction_runs row
+  API->>DB: Insert transactions (LLM category labels)
+  API-->>Client: extraction_id + extracted data
+
+  Client->>API: POST /transactions/categories (extraction_id, updates[])
+  API->>DB: Update categories (if provided)
+  API->>DB: Enqueue embedding_jobs
+  API-->>Client: updated_count, queued_embedding_jobs
+
+  Worker->>DB: Process pending embedding_jobs
+  Worker->>DB: Store embeddings on transactions
+
+  Client->>API: POST /qa (question)
+  API->>DB: Retrieve constrained semantic matches
+  API-->>Client: Answer + useful supporting matches
+```
+
 ## Features
 
 - Extracts transactions into JSON (`date`, `payee`, `amount`, `upiTransactionId`)
 - Adds `type` as `credit`/`debit` (`credit` when source label contains `Received from`)
+- Adds semantic `category` labels using a canonical category set via LLM
 - Captures statement period (`start`, `end`, `totalSent`, `totalReceived`) when present
 - Verifies UPI ID presence and uniqueness
 - Reconciles extracted totals with statement header totals
+- Supports bulk user category verification/update and asynchronous embedding generation
+- Stores 768-dim embeddings in PostgreSQL (`pgvector`) for semantic QA retrieval
 - Returns exit code `2` when extraction succeeds but verification fails
 
 ## Requirements
@@ -53,6 +109,7 @@ curl -X POST "http://127.0.0.1:8000/extract" \
 - Python 3.12+ (or `uv`, recommended)
 - Project dependency: `pdfplumber` (installed via project setup)
 - PostgreSQL connection string via `DATABASE_URL`
+- Google API key via `GOOGLE_API_KEY` (Gemini categorization, embeddings, QA)
 
 ## Quick Start (uv recommended)
 
@@ -61,6 +118,7 @@ From the project root:
 ```powershell
 uv sync
 set DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/finbrain
+set GOOGLE_API_KEY=<your_google_api_key>
 uv run alembic upgrade head
 uv run extract_gpay.py data\gpay_statement.pdf
 ```
@@ -87,6 +145,13 @@ pip install -e .
 ```
 
 ## Usage
+
+### API flow for semantic QA
+
+1. Upload statement to `POST /extract` (response includes categories per transaction and `extraction_id`).
+2. Verify/correct categories with `POST /transactions/categories` using `extraction_id`.
+3. Embeddings are generated asynchronously and stored in DB (`vector(768)`) without blocking response.
+4. Ask semantic questions with `POST /qa`.
 
 ### Direct script
 
@@ -144,6 +209,7 @@ Generated JSON shape:
       "date": "01 Aug, 2025 06:20 PM",
       "payee": "NAVEEN KUMAR S",
       "type": "debit",
+      "category": "rent",
       "amount": 630.0,
       "upiTransactionId": "521314926792"
     }
@@ -179,6 +245,7 @@ finbrain
 │  ├─ env.py
 │  └─ script.py.mako
 ├─ alembic.ini
+├─ categories.py
 ├─ config.py
 ├─ db/
 │  ├─ base.py
@@ -186,7 +253,13 @@ finbrain
 ├─ extract_gpay.py
 ├─ main.py
 ├─ models/
+│  ├─ embedding_job.py
+│  ├─ extraction_run.py
 │  └─ transaction.py
+├─ services/
+│  ├─ categorization.py
+│  ├─ embeddings.py
+│  └─ semantic_qa.py
 ├─ pyproject.toml
 ├─ schemas.py
 ├─ docs/
@@ -200,5 +273,6 @@ finbrain
 
 - **No transactions extracted**: confirm the PDF is a Google Pay statement format supported by this parser.
 - **Verification mismatches**: review top-ups/received entries in output and compare with statement period totals.
-- **Duplicate imports**: `/extract` skips rows whose `upi_id` already exists and inserts only new rows.
+- **Duplicate imports**: `/extract` skips duplicate rows for the same extraction run (`extraction_id` + `upi_id`).
+- **LLM errors**: ensure `GOOGLE_API_KEY` is configured for category labeling, embeddings, and QA.
 - **Dependency errors**: re-run `uv sync` (or reinstall via pip environment setup).

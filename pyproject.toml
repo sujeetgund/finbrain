@@ -9,13 +9,16 @@ dependencies = [
     "fastapi>=0.135.1",
     "langchain>=1.2.10",
     "langchain-google-genai>=4.2.1",
+    "langchain-postgres>=0.0.15",
     "langchain-groq>=1.1.2",
+    "langgraph>=1.0.2",
     "pdfplumber>=0.11.9",
     "psycopg[binary]>=3.2.10",
     "pydantic-settings>=2.11.0",
     "python-multipart>=0.0.20",
     "sqlalchemy>=2.0.48",
     "uvicorn>=0.41.0",
+    "psycopg2>=2.9.11",
 ]
 
 [dependency-groups]

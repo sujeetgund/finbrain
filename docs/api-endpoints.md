@@ -11,6 +11,33 @@ This document describes the FastAPI service endpoints for Google Pay statement e
   - Swagger UI: `/docs`
   - ReDoc: `/redoc`
 
+## End-to-End API Sequence
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as FastAPI
+    participant DB as PostgreSQL
+    participant Worker as Embedding Worker
+
+    Client->>API: POST /extract
+    API->>DB: create extraction_runs row
+    API->>DB: insert transactions (LLM-labeled categories)
+    API-->>Client: extraction_id + extracted payload
+
+    Client->>API: POST /transactions/categories
+    API->>DB: apply updates (or no-op for updates=[])
+    API->>DB: enqueue embedding_jobs
+    API-->>Client: updated_count + queued_embedding_jobs
+
+    Worker->>DB: process pending embedding_jobs
+    Worker->>DB: persist embeddings on transactions
+
+    Client->>API: POST /qa
+    API->>DB: constrained semantic retrieval
+    API-->>Client: answer + useful supporting transactions
+```
+
 ## 1) Health Check
 
 - **Method:** `GET`
@@ -35,8 +62,9 @@ This document describes the FastAPI service endpoints for Google Pay statement e
 - **Accepted file type:** `.pdf`
 - **Max upload size:** `10 MB`
 - **Storage behavior:** Extracted transactions are persisted to PostgreSQL.
-- **DB constraints:** `upi_id` must be unique and `type` must be one of `credit`/`debit`.
-- **Duplicate handling:** rows with duplicate `upi_id` are skipped; only new rows are inserted.
+- **Categorization behavior:** Transactions are labeled into canonical categories using an LLM before persistence.
+- **DB constraints:** `extraction_id + upi_id` must be unique and `type` must be one of `credit`/`debit`.
+- **Duplicate handling:** rows with duplicate `upi_id` within the same extraction run are skipped.
 
 ### Request Example (cURL)
 
@@ -54,10 +82,11 @@ curl -X POST "http://127.0.0.1:8000/extract" \
 
 ```json
 {
+  "extraction_id": "6fd456d7-50b4-4f55-a4d0-8b9350c6a4ce",
   "project": "finbrain",
   "warnings": [
     "Sent total mismatch: extracted ₹1,000.00 vs PDF header ₹900.00 (diff: ₹100.00)",
-    "Skipped 3 duplicate transaction(s) based on existing upi_id"
+    "Skipped 3 duplicate transaction(s) within the same extraction run"
   ],
   "data": {
     "transactionPeriod": {
@@ -72,6 +101,7 @@ curl -X POST "http://127.0.0.1:8000/extract" \
         "date": "01 Aug, 2025 06:20 PM",
         "payee": "NAVEEN KUMAR S",
         "type": "debit",
+        "category": "rent",
         "amount": 630.0,
         "upiTransactionId": "521314926792"
       }
@@ -176,8 +206,99 @@ curl -G "http://127.0.0.1:8000/transactions" \
     "transaction_date": "2025-08-01T18:20:00",
     "payee": "NAVEEN KUMAR S",
     "type": "debit",
+    "category": "rent",
     "amount": 630.0,
     "upi_id": "521314926792"
   }
 ]
+```
+
+## 4) Bulk Verify/Update Categories
+
+- **Method:** `POST`
+- **Path:** `/transactions/categories`
+- **Purpose:** Apply user-verified category corrections and enqueue asynchronous embedding generation.
+
+### Request Example
+
+```json
+{
+  "extraction_id": "6fd456d7-50b4-4f55-a4d0-8b9350c6a4ce",
+  "updates": [
+    {
+      "upi_id": "521314926792",
+      "category": "rent"
+    },
+    {
+      "upi_id": "521314926793",
+      "category": "entertainment"
+    }
+  ]
+}
+```
+
+`updates` can be an empty array. In that case, no category updates are applied and embedding generation is queued for all transactions in the provided extraction run.
+
+### Success Response `200`
+
+```json
+{
+  "updated_count": 2,
+  "queued_embedding_jobs": 2
+}
+```
+
+Notes:
+
+- This endpoint returns immediately and does not block on embedding generation.
+- Embeddings are generated from payee + verified category + transaction metadata and stored in DB.
+
+### Error `404 Not Found`
+
+Returned when the provided `extraction_id` does not exist.
+
+```json
+{
+  "detail": "Extraction run '<extraction_id>' not found"
+}
+```
+
+## 5) Semantic QA
+
+- **Method:** `POST`
+- **Path:** `/qa`
+- **Purpose:** Apply LLM-derived constraints from the natural-language question, retrieve semantically relevant transactions, and return an answer with useful supporting transactions.
+
+### Request Example
+
+```json
+{
+  "question": "How much did I spend on entertainment in January?"
+}
+```
+
+Notes:
+
+- Retrieval count is handled internally by the service.
+- Optional retrieval tuning is available via environment variable `SEMANTIC_QA_RETRIEVAL_LIMIT`.
+- The response only includes transactions selected as useful for answer generation, not a fixed number.
+
+### Success Response `200`
+
+```json
+{
+  "answer": "Based on the retrieved transactions, entertainment spend was ₹4,500.00 in January.",
+  "matches": [
+    {
+      "id": "b5815c93-7c9a-4f73-b2b6-f13dff0f6d2c",
+      "transaction_date": "2025-01-15T20:10:00",
+      "payee": "PVR CINEMAS",
+      "category": "entertainment",
+      "type": "debit",
+      "amount": 1200.0,
+      "upi_id": "521314926792",
+      "score": 0.901234
+    }
+  ]
+}
 ```

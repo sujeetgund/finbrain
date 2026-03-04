@@ -1,26 +1,47 @@
 from datetime import datetime
 from decimal import Decimal
+import logging
 import re
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
-from sqlalchemy import select
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
+from sqlalchemy import case, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from extract_gpay import parse_transactions_from_file, verify
 from db.session import get_db
+from models.extraction_run import ExtractionRun as ExtractionRunEntity
 from models.transaction import Transaction as TransactionEntity
 from schemas import (
     ErrorResponseModel,
+    CategoryUpdateRequestModel,
+    CategoryUpdateResponseModel,
     ExtractResponseModel,
     ExtractionPayloadModel,
+    SemanticQARequestModel,
+    SemanticQAResponseModel,
     StoredTransactionModel,
     TransactionModel,
     TransactionPeriodModel,
     VerificationModel,
+)
+from services import (
+    answer_semantic_question,
+    enqueue_embedding_jobs,
+    label_categories_for_transactions,
+    process_embedding_jobs_with_fresh_session,
 )
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
@@ -32,6 +53,8 @@ app = FastAPI(
     description="Extract transaction data from Google Pay statement PDFs.",
     version="0.1.0",
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_statement_datetime(value: str) -> datetime:
@@ -71,7 +94,7 @@ def _raise_persistence_http_error(exc: SQLAlchemyError) -> None:
         constraint_name = getattr(diagnostic, "constraint_name", None)
         message_detail = getattr(diagnostic, "message_detail", None)
 
-        if constraint_name == "uq_transactions_upi_id":
+        if constraint_name == "uq_transactions_extraction_upi_id":
             duplicate_upi_id = _extract_duplicate_upi_id(message_detail)
             if duplicate_upi_id:
                 detail = f"Duplicate transaction detected: upi_id '{duplicate_upi_id}' already exists"
@@ -102,6 +125,7 @@ def _raise_persistence_http_error(exc: SQLAlchemyError) -> None:
 
 @app.get("/health")
 def health() -> dict:
+    logger.info("Health check requested")
     return {"status": "ok", "project": "finbrain"}
 
 
@@ -120,6 +144,13 @@ def extract_gpay_statement(
     statement: UploadFile = File(..., description="Google Pay statement PDF file"),
     db: Session = Depends(get_db),
 ) -> ExtractResponseModel:
+    extraction_id = uuid4()
+    logger.info(
+        "Extract request received extraction_id=%s filename=%s",
+        extraction_id,
+        statement.filename,
+    )
+
     filename = statement.filename or ""
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(
@@ -158,8 +189,28 @@ def extract_gpay_statement(
 
     verification_result = verify(transactions, period)
 
+    categorization_input = [
+        {
+            "index": index,
+            "date": transaction.date,
+            "payee": transaction.payee,
+            "type": transaction.type,
+            "amount": transaction.amount,
+            "upiTransactionId": transaction.upiTransactionId,
+        }
+        for index, transaction in enumerate(transactions)
+    ]
+
+    try:
+        categories = label_categories_for_transactions(categorization_input)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to categorize transactions: {exc}",
+        ) from exc
+
     rows_to_insert: list[dict] = []
-    for transaction in transactions:
+    for index, transaction in enumerate(transactions):
         try:
             transaction_date = _parse_statement_datetime(transaction.date)
         except ValueError as exc:
@@ -171,29 +222,43 @@ def extract_gpay_statement(
         rows_to_insert.append(
             {
                 "id": uuid4(),
+                "extraction_id": extraction_id,
                 "transaction_date": transaction_date,
                 "payee": transaction.payee,
                 "type": transaction.type,
+                "category": categories[index],
                 "amount": Decimal(str(transaction.amount)),
                 "upi_id": transaction.upiTransactionId,
             }
         )
 
-    inserted_count = 0
     skipped_count = 0
     try:
+        db.add(ExtractionRunEntity(id=extraction_id))
+        db.flush()
         if rows_to_insert:
             insert_statement = insert(TransactionEntity).values(rows_to_insert)
             insert_statement = insert_statement.on_conflict_do_nothing(
-                index_elements=[TransactionEntity.upi_id]
+                index_elements=[
+                    TransactionEntity.extraction_id,
+                    TransactionEntity.upi_id,
+                ]
             )
-            insert_statement = insert_statement.returning(TransactionEntity.upi_id)
+            insert_statement = insert_statement.returning(TransactionEntity.id)
             result = db.execute(insert_statement)
             inserted_count = len(result.scalars().all())
             skipped_count = len(rows_to_insert) - inserted_count
-            db.commit()
+        db.commit()
+        logger.info(
+            "Extract completed extraction_id=%s total=%d inserted=%d skipped=%d",
+            extraction_id,
+            len(rows_to_insert),
+            len(rows_to_insert) - skipped_count,
+            skipped_count,
+        )
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.exception("Extract persistence failed extraction_id=%s", extraction_id)
         _raise_persistence_http_error(exc)
 
     payload = ExtractionPayloadModel(
@@ -213,10 +278,11 @@ def extract_gpay_statement(
                 date=t.date,
                 payee=t.payee,
                 type=t.type,
+                category=categories[index],
                 amount=t.amount,
                 upiTransactionId=t.upiTransactionId,
             )
-            for t in transactions
+            for index, t in enumerate(transactions)
         ],
     )
 
@@ -230,10 +296,11 @@ def extract_gpay_statement(
     top_level_warnings = [*verification_result.failed, *verification_result.warnings]
     if skipped_count:
         top_level_warnings.append(
-            f"Skipped {skipped_count} duplicate transaction(s) based on existing upi_id"
+            f"Skipped {skipped_count} duplicate transaction(s) within the same extraction run"
         )
 
     return ExtractResponseModel(
+        extraction_id=extraction_id,
         project="finbrain",
         warnings=top_level_warnings,
         data=payload,
@@ -256,6 +323,13 @@ def get_transactions(
     ),
     db: Session = Depends(get_db),
 ) -> list[StoredTransactionModel]:
+    logger.info(
+        "Transactions requested start_date=%s end_date=%s payees_count=%d type=%s",
+        start_date,
+        end_date,
+        len(payees) if payees else 0,
+        transaction_type,
+    )
     query = select(TransactionEntity)
 
     if start_date:
@@ -273,7 +347,9 @@ def get_transactions(
 
     try:
         rows = db.execute(query).scalars().all()
+        logger.info("Transactions returned count=%d", len(rows))
     except SQLAlchemyError as exc:
+        logger.exception("Transactions query failed")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to read transactions: {exc}",
@@ -285,8 +361,120 @@ def get_transactions(
             transaction_date=row.transaction_date,
             payee=row.payee,
             type=row.type,
+            category=row.category,
             amount=row.amount,
             upi_id=row.upi_id,
         )
         for row in rows
     ]
+
+
+@app.post(
+    "/transactions/categories",
+    response_model=CategoryUpdateResponseModel,
+    responses={404: {"model": ErrorResponseModel}, 500: {"model": ErrorResponseModel}},
+)
+def update_transaction_categories(
+    payload: CategoryUpdateRequestModel,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> CategoryUpdateResponseModel:
+    logger.info(
+        "Category update request extraction_id=%s updates_count=%d",
+        payload.extraction_id,
+        len(payload.updates),
+    )
+    extraction_run = db.get(ExtractionRunEntity, payload.extraction_id)
+    if extraction_run is None:
+        logger.warning(
+            "Category update requested for missing extraction_id=%s",
+            payload.extraction_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Extraction run '{payload.extraction_id}' not found",
+        )
+
+    updates_by_upi = {item.upi_id: item.category.value for item in payload.updates}
+    updated_count = 0
+
+    try:
+        if updates_by_upi:
+            category_case = case(
+                updates_by_upi,
+                value=TransactionEntity.upi_id,
+                else_=TransactionEntity.category,
+            )
+            result = db.execute(
+                update(TransactionEntity)
+                .where(TransactionEntity.extraction_id == payload.extraction_id)
+                .where(TransactionEntity.upi_id.in_(list(updates_by_upi.keys())))
+                .values(category=category_case, embedding=None)
+                .returning(TransactionEntity.id)
+            )
+            transaction_ids = result.scalars().all()
+            updated_count = len(transaction_ids)
+        else:
+            transaction_ids = (
+                db.execute(
+                    select(TransactionEntity.id).where(
+                        TransactionEntity.extraction_id == payload.extraction_id
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+        queued_count = enqueue_embedding_jobs(db, transaction_ids)
+        db.commit()
+        logger.info(
+            "Category update completed extraction_id=%s updated=%d queued_embedding_jobs=%d",
+            payload.extraction_id,
+            updated_count,
+            queued_count,
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception(
+            "Category update failed extraction_id=%s", payload.extraction_id
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update categories: {exc}",
+        ) from exc
+
+    if queued_count:
+        background_tasks.add_task(process_embedding_jobs_with_fresh_session)
+
+    return CategoryUpdateResponseModel(
+        updated_count=updated_count,
+        queued_embedding_jobs=queued_count,
+    )
+
+
+@app.post(
+    "/qa",
+    response_model=SemanticQAResponseModel,
+    responses={500: {"model": ErrorResponseModel}},
+)
+def semantic_qa(
+    payload: SemanticQARequestModel,
+    db: Session = Depends(get_db),
+) -> SemanticQAResponseModel:
+    logger.info("QA request received question_length=%d", len(payload.question))
+    try:
+        result = answer_semantic_question(
+            db=db,
+            question=payload.question,
+        )
+        logger.info("QA response generated matches_count=%d", len(result["matches"]))
+        return SemanticQAResponseModel(
+            answer=result["answer"],
+            matches=result["matches"],
+        )
+    except Exception as exc:
+        logger.exception("QA request failed")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Semantic QA failed: {exc}",
+        ) from exc
