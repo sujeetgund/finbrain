@@ -144,6 +144,38 @@ python -m venv .venv
 pip install -e .
 ```
 
+## Docker (Cloud Run)
+
+The included multi-stage `Dockerfile` is optimized for Google Cloud Run deployment.
+
+### Build image
+
+```bash
+docker build -t finbrain:latest .
+```
+
+### Run locally
+
+```bash
+docker run --rm -p 8080:8080 --env-file .env finbrain:latest
+```
+
+### Deploy to Google Cloud Run
+
+```bash
+gcloud builds submit --tag gcr.io/<PROJECT_ID>/finbrain:latest
+gcloud run deploy finbrain \
+  --image gcr.io/<PROJECT_ID>/finbrain:latest \
+  --platform managed \
+  --region <REGION> \
+  --allow-unauthenticated
+```
+
+Required runtime env vars on Cloud Run:
+
+- `DATABASE_URL`
+- `GOOGLE_API_KEY`
+
 ## Usage
 
 ### API flow for semantic QA
